@@ -1,0 +1,13 @@
+__pycache__/
+.env*
+*.env
+*.key
+*.pem
+*.wif
+key*.txt
+config.ini
+*.db
+sensora_buyer/
+quote*.json
+venv/
+*.egg-info/
