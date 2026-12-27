@@ -234,7 +234,7 @@ def test_a_former_owner_is_not_paid(world):
     """The sensor is sold and listed by its new owner. The old one keeps it running with the old papers."""
     client, new, spare, old = world.client(), Key.new(), Key.new(), world.sensor.shop.advert
     offer = documents.change_owner(world.wallet, world.sensor.owners, NOW, new.public, spare.public)
-    sold = documents.accept_owner(new, offer)
+    sold = documents.accept_owner(new, offer, spare.public)
     world.registry.invite(new.public, "New Lab", NOW)
     world.registry.add_advert(documents.advert(spare, sold, "2a01:4f8:1:2::/64", address.find_modifier(public_der(spare.public)),
                                                8291, old["services"], NOW + 1), NOW + 1)
