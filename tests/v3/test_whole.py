@@ -9,11 +9,11 @@ import threading
 import time
 
 import pytest
-from sensora_core import buyer, documents, payments, proof, selling, server
+from sensora_core import address, buyer, documents, payments, proof, selling, server
 from sensora_core import __main__ as program
 from sensora_core.documents import Refused
 from sensora_core.encoding import sha256
-from sensora_core.keys import Key
+from sensora_core.keys import Key, public_der
 from sensora_indexer.v3 import api, gateway, prober
 from sensora_indexer.v3.registry import Registry
 
@@ -69,14 +69,11 @@ class World:
         self.id = self.registry.find(NOW, simulated=True)[1][0]["sensor_id"]
         assert prober.test_all(self.registry, lambda url: self.load(url, 30), NOW, look_up=self.chain.look_up) == {"good": 1}
 
-    def load(self, request, seconds):
+    def load(self, url, seconds, body=None):
         if self.down:
             raise ConnectionRefusedError
         there, here = f"http://[{self.sensor.shop.advert['address']}]:8291", f"http://127.0.0.1:{self.sensor.web.server_port}"
-        if isinstance(request, str):
-            return buyer._load(request.replace(there, here), seconds)
-        request.full_url = request.full_url.replace(there, here)
-        return buyer._load(request, seconds)
+        return buyer._load(url.replace(there, here), seconds, body)
 
     def client(self, name="buyer", **changes):
         return Client(self.url, self.folder / name, **{"most_per_order": 1000, "most_per_day": 2000, "pay": self.chain.pay,
@@ -229,3 +226,68 @@ def test_the_command_line(world):
     # This command looks receipts up for real; there are none, so nothing is asked.
     assert len(command("collect", quote["quote_id"], txid)["readings"]) == 12
     assert "Refused" in command("price", world.id, "2027-01-01T00", "2026-01-01T00")
+
+
+# --- attacks that an independent check found -----------------------------------------
+
+def test_a_former_owner_is_not_paid(world):
+    """The sensor is sold and listed by its new owner. The old one keeps it running with the old papers."""
+    client, new, spare, old = world.client(), Key.new(), Key.new(), world.sensor.shop.advert
+    offer = documents.change_owner(world.wallet, world.sensor.owners, NOW, new.public, spare.public)
+    sold = documents.accept_owner(new, offer)
+    world.registry.invite(new.public, "New Lab", NOW)
+    world.registry.add_advert(documents.advert(spare, sold, "2a01:4f8:1:2::/64", address.find_modifier(public_der(spare.public)),
+                                               8291, old["services"], NOW + 1), NOW + 1)
+    for act in (lambda: client.check(world.id), lambda: client.buy(world.id, START, START + 3600)):
+        with pytest.raises((Refused, OSError)):
+            act()
+    assert world.chain.known == {}
+
+
+def test_two_programs_share_one_daily_limit(world):
+    clients = [world.client("shared", most_per_day=60) for _ in range(6)]  # room for two orders of 24
+    results = []
+
+    def go(client):
+        try:
+            results.append(client.buy(world.id, START, START + 3600)["satoshis"])
+        except OverLimit:
+            results.append(0)
+
+    threads = [threading.Thread(target=go, args=(client,)) for client in clients]
+    [t.start() for t in threads], [t.join() for t in threads]
+    assert sorted(results) == [0, 0, 0, 0, 24, 24]
+    assert len(clients[0]._read("purchases.json", [])) == 2 and all(item["txid"] for item in clients[0]._read("purchases.json", []))
+
+
+def test_the_index_cannot_send_a_buyer_elsewhere(world, monkeypatch):
+    client, asked = world.client(), []
+    monkeypatch.setattr("socket.create_connection", lambda place, **k: asked.append(place) or (_ for _ in ()).throw(OSError()))
+    listing = world.registry.one(world.id, NOW)
+    client._way(world.id, {**listing, "url": "http://[::1]:22"})
+    assert asked == [(world.sensor.shop.advert["address"], 8291)]
+
+
+def test_the_index_cannot_change_what_a_sensor_says(world, monkeypatch):
+    real = buyer._get
+
+    def lying(url):
+        answer = real(url)
+        for item in answer.get("sensors", []):
+            item.update(simulated=False, price_sats_per_reading=1, services=[])
+        return answer
+    monkeypatch.setattr(buyer, "_get", lying)
+    [item] = world.client().find()
+    assert item["simulated"] is True and item["price_sats_per_reading"] == 2 and item["services"]
+
+
+def test_odd_messages_do_not_stop_the_tool(world, monkeypatch):
+    client = world.client()
+    for message in ({"id": 1, "method": "tools/call", "params": [1]}, {"id": 1, "method": "tools/call", "params": {"name": "check_sensor", "arguments": 5}},
+                    {"id": 1, "method": "initialize", "params": "x"}):
+        assert agent_tool.answer(client, message)["id"] == 1
+
+    def broken(*a, **k):
+        raise OverflowError("x")
+    monkeypatch.setattr(client, "find", broken)
+    assert agent_tool.answer(client, {"id": 1, "method": "tools/call", "params": {"name": "find_sensors"}})["result"]["isError"]

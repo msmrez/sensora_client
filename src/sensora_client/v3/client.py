@@ -7,9 +7,10 @@ import ipaddress
 import json
 import os
 import socket
-import threading
+import sqlite3
 import time
 import urllib.parse
+from contextlib import contextmanager
 from pathlib import Path
 
 from sensora_core import buyer, documents, payments, selling
@@ -32,7 +33,6 @@ class Client:
         self.most_per_order, self.most_per_day, self.pay, self.look_up = most_per_order, most_per_day, pay, look_up
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.key = Key.load_or_create(self.folder / "buyer.key")  # says who collects; it holds no money
-        self._buying = threading.Lock()
 
     # --- find -----------------------------------------------------------------
 
@@ -47,8 +47,12 @@ class Client:
         for item in answer.get("sensors", []):
             try:
                 advert = documents.check_advert(item["advert"], int(time.time()))
-                if advert["sensor_id"] == item["sensor_id"]:
-                    found.append(item)
+                if advert["sensor_id"] != item["sensor_id"]:
+                    continue
+                services = advert["services"]  # what the sensor signed counts, not what the index says about it
+                found.append({**item, "services": services, "simulated": any(s.get("simulated") for s in services),
+                              "price_sats_per_reading": min((s["price_sats_per_reading"] for s in services
+                                                             if s.get("price_sats_per_reading")), default=None)})
             except (KeyError, TypeError, Refused):
                 continue
         return found
@@ -59,24 +63,41 @@ class Client:
         return buyer._get(f"{self.index}/v3/sensors/{sensor_id}")
 
     def _way(self, sensor_id: str, listing: dict) -> str:
-        """The sensor's own address when this computer has IPv6 and the sensor answers there, or else the indexer's gateway."""
-        place = urllib.parse.urlsplit(listing["url"])
+        """The sensor's own address when this computer has IPv6 and the sensor answers there, or else the indexer's gateway.
+        The address is the one in the signed advert, and a public one, so an index can't send you into your own network."""
         try:
-            ipaddress.IPv6Address(place.hostname)
-            socket.create_connection((place.hostname, place.port), timeout=4).close()
-            return listing["url"]
-        except (OSError, ValueError):
-            return f"{self.index}/v3/via/{sensor_id}"
+            advert = documents.check_advert(listing.get("advert"), int(time.time()))
+            place, port = advert["address"], advert["port"]
+            if advert["sensor_id"] == sensor_id and ipaddress.IPv6Address(place).is_global:
+                socket.create_connection((place, port), timeout=4).close()
+                return f"http://[{place}]:{port}"
+        except (OSError, Refused):
+            pass
+        return f"{self.index}/v3/via/{sensor_id}"
+
+    def _owners(self, sensor_id: str, listing: dict) -> list[dict] | None:
+        """The longest owner chain known for a sensor: from an earlier check here, or from the index. The index learns of a
+        sale from the new owner, so a former owner who still runs the sensor can't be paid with an old chain."""
+        kept, listed = self._read("known.json", {}).get(sensor_id), (listing.get("advert") or {}).get("owners")
+        if listed is not None:
+            documents.check_owners(listed)
+        if not kept or not listed:
+            return kept or listed
+        if documents.continues(listed, kept):
+            return listed
+        if documents.continues(kept, listed):
+            return kept
+        raise Refused("the index names another owner than the one you knew, and that owner did not sign the change")
 
     # --- check ----------------------------------------------------------------
 
     def check(self, sensor_id: str) -> dict:
         """All that can be tested for free. Remembers the owners, so a stolen sensor is noticed the next time."""
         listing = self._listing(sensor_id)
-        known = self._read("known.json", {})
         found = buyer.check_sensor(self._way(sensor_id, listing), withdrawals=listing.get("withdrawals", []),
-                                   known=known.get(sensor_id), look_up=self.look_up, expect=sensor_id)
-        self._write("known.json", {**known, sensor_id: found["owners"]})
+                                   known=self._owners(sensor_id, listing), look_up=self.look_up, expect=sensor_id)
+        with self._alone():
+            self._write("known.json", {**self._read("known.json", {}), sensor_id: found["owners"]})
         found["blockchain"].pop("fingerprints")
         return {**{name: value for name, value in found.items() if name != "owners"},
                 "trust": listing.get("trust"), "owner_name": listing.get("owner_name")}
@@ -85,9 +106,10 @@ class Client:
 
     def price(self, sensor_id: str, start: int, end: int) -> dict:
         """Asks the price of whole hours, in seconds since 1970. Pays nothing. Returns what to pay and a `quote_id`."""
-        listing, known = self._listing(sensor_id), self._read("known.json", {})
+        listing = self._listing(sensor_id)
         way = self._way(sensor_id, listing)
-        advert = buyer.check_advert(way, withdrawals=listing.get("withdrawals", []), known=known.get(sensor_id), expect=sensor_id)
+        advert = buyer.check_advert(way, withdrawals=listing.get("withdrawals", []),
+                                    known=self._owners(sensor_id, listing), expect=sensor_id)
         if any(service.get("simulated") for service in advert["services"]) and not self.simulated:
             raise Refused("this sensor's readings are made up")
         order = selling.order(self.key, advert["sensor_key"], start, end)
@@ -113,8 +135,8 @@ class Client:
         its `quote_id` and `txid` in purchases.json, so `collect` can go on from there."""
         if self.pay is None:
             raise Refused("no wallet is connected; pay by hand and use collect")
-        with self._buying:
-            quote = self.price(sensor_id, start, end)
+        quote = self.price(sensor_id, start, end)
+        with self._alone():  # also from another program that uses this folder
             made = self._read("purchases.json", [])
             now = int(time.time())
             spent = sum(item["satoshis"] for item in made if item["time"] > now - DAY)
@@ -122,8 +144,10 @@ class Client:
                 raise OverLimit(f"this order of {quote['satoshis']} satoshis would go over the limit of {self.most_per_day} a day")
             entry = {"time": now, "sensor_id": sensor_id, "quote_id": quote["quote_id"], "satoshis": quote["satoshis"], "txid": None}
             self._write("purchases.json", made + [entry])  # counted before the wallet is asked, so a crash can't hide it
-            entry["txid"] = self.pay(quote["address"], quote["satoshis"], quote["memo"])
-            self._write("purchases.json", made + [entry])
+        entry["txid"] = self.pay(quote["address"], quote["satoshis"], quote["memo"])
+        with self._alone():
+            self._write("purchases.json", [entry if item["quote_id"] == entry["quote_id"] else item
+                                           for item in self._read("purchases.json", [])])
         for left in range(tries - 1, -1, -1):
             try:
                 return {**self.collect(quote["quote_id"], entry["txid"]), "satoshis": quote["satoshis"], "txid": entry["txid"]}
@@ -136,6 +160,16 @@ class Client:
 
     # --- files ----------------------------------------------------------------
 
+    @contextmanager
+    def _alone(self):
+        """One program at a time. SQLite's own lock works on every system, and a crash lets go of it."""
+        lock = sqlite3.connect(self.folder / "lock.db", timeout=60, isolation_level=None)
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+            yield
+        finally:
+            lock.close()
+
     @staticmethod
     def _clean(quote_id: str) -> str:
         if len(quote_id) != 64 or not quote_id.isalnum():
@@ -147,6 +181,6 @@ class Client:
         return json.loads(file.read_text()) if file.exists() else other
 
     def _write(self, name: str, value) -> None:
-        part = self.folder / f".{name}.new"
+        part = self.folder / f".{name}.{os.urandom(6).hex()}"
         part.write_text(json.dumps(value, indent=1))
         os.replace(part, self.folder / name)

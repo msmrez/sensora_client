@@ -63,7 +63,8 @@ def answer(client: Client, message: dict) -> dict | None:
     """One message in, one out. None for a notification."""
     if not isinstance(message, dict) or "id" not in message:
         return None
-    method, given = message.get("method"), message.get("params") or {}
+    method, given = message.get("method"), message.get("params")
+    given = given if isinstance(given, dict) else {}
 
     def reply(**body):
         return {"jsonrpc": "2.0", "id": message["id"], **body}
@@ -83,8 +84,10 @@ def answer(client: Client, message: dict) -> dict | None:
             text, failed = f"Refused: {reason}", True
         except OSError as reason:
             text, failed = f"Could not be reached: {reason}", True
-        except (KeyError, TypeError, ValueError) as reason:
+        except (AttributeError, KeyError, TypeError, ValueError) as reason:
             text, failed = f"The request is not in the right form: {reason}", True
+        except Exception as reason:  # nothing that a sensor or an index sends may stop the tool
+            text, failed = f"This did not work: {type(reason).__name__}", True
         return reply(result={"content": [{"type": "text", "text": text}, {"type": "text", "text": WARNING}], "isError": failed})
     return reply(error={"code": -32601, "message": "Unknown method"})
 
