@@ -11,7 +11,7 @@ Environment=PYTHONPATH=/opt/sensora/sensora_client/src:/opt/sensora/sensora_agen
 RuntimeDirectory=sensora-wallet
 RuntimeDirectoryMode=0750
 UMask=0077
-ExecStart=/usr/bin/python3 -P -m sensora_client.v3.wallet --folder /var/lib/sensora-wallet/money run --socket /run/sensora-wallet/pay.sock --group sensora-buyers
+ExecStart=/usr/bin/python3 -P -m sensora_client.v3.wallet_cli --folder /var/lib/sensora-wallet/money run --socket /run/sensora-wallet/pay.sock --group sensora-buyers
 Restart=on-failure
 RestartSec=5
 MemoryMax=200M

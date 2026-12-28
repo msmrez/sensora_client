@@ -34,7 +34,7 @@ Before it pays, the wallet itself checks that the sensor signed the quote, that 
 ```
 sudo useradd --system --create-home --home-dir /var/lib/sensora-wallet --shell /usr/sbin/nologin sensora-wallet
 sudo groupadd sensora-buyers && sudo usermod -aG sensora-buyers sensora-wallet && sudo usermod -aG sensora-buyers AGENT_USER
-W="sudo -u sensora-wallet env -C / PYTHONPATH=/opt/sensora/sensora_client/src:/opt/sensora/sensora_agent python3 -P -m sensora_client.v3.wallet --folder /var/lib/sensora-wallet/money"
+W="sudo -u sensora-wallet env -C / PYTHONPATH=/opt/sensora/sensora_client/src:/opt/sensora/sensora_agent python3 -P -m sensora_client.v3.wallet_cli --folder /var/lib/sensora-wallet/money"
 $W make                                             # prints the address to put a little BSV in
 $W limits --per-purchase 1000 --per-day 5000        # satoshis, network fees included
 sudo cp /opt/sensora/sensora_client/deploy/sensora-wallet.service /etc/systemd/system/
