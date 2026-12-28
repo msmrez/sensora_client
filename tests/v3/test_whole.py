@@ -109,10 +109,11 @@ def test_limits_stop_an_order_before_the_wallet(world):
     assert asked == []
     careful = world.client("careful", most_per_day=1000)
     careful.buy(world.id, START, START + 86400)
+    assert careful.buy(world.id, START, START + 86400)["paid_before"] and len(world.chain.known) == 1  # the same hours are not paid twice
     with pytest.raises(OverLimit, match="a day"):
-        careful.buy(world.id, START, START + 86400)
+        careful.buy(world.id, START, START + 86400, again=True)
     with pytest.raises(OverLimit, match="a day"):  # also after a restart
-        world.client("careful", most_per_day=1000).buy(world.id, START, START + 86400)
+        world.client("careful", most_per_day=1000).buy(world.id, START + 3600, START + 90000)
     with pytest.raises(Refused, match="no wallet"):
         world.client(pay=None).buy(world.id, START, START + 3600)
 

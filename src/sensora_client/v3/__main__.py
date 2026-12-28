@@ -6,6 +6,7 @@ import sys
 from sensora_core.documents import Refused
 
 from . import agent_tool
+from .wallet import WalletLink
 from .client import Client
 
 
@@ -15,6 +16,7 @@ def main() -> None:
     parser.add_argument("--folder", default="sensora_buyer", help="where quotes and the collecting key are kept")
     parser.add_argument("--most-per-order", type=int, default=0, help="satoshis; a higher price is refused")
     parser.add_argument("--simulated", action="store_true", help="accept made-up readings, for a test")
+    parser.add_argument("--wallet", metavar="SOCKET", help="the socket of a running wallet (wallet.py), to buy inside its owner's limits")
     commands = parser.add_subparsers(dest="command", required=True)
     find = commands.add_parser("find")
     for name in ("kind", "area", "sort"):
@@ -29,9 +31,13 @@ def main() -> None:
     collect = commands.add_parser("collect", help="get the readings after your own wallet has paid")
     collect.add_argument("quote_id")
     collect.add_argument("txid")
+    buy = commands.add_parser("buy", help="ask the price, pay from the wallet and get the readings")
+    for name in ("sensor_id", "start", "end"):
+        buy.add_argument(name)
     commands.add_parser("tool", help="run as a tool for an AI assistant")
     args = parser.parse_args()
-    client = Client(args.index, args.folder, args.most_per_order, simulated=args.simulated)
+    client = Client(args.index, args.folder, args.most_per_order, simulated=args.simulated,
+                    wallet=WalletLink(args.wallet) if args.wallet else None)
     if args.command == "tool":
         return agent_tool.run(client)
     act = {
@@ -39,6 +45,7 @@ def main() -> None:
                                     limit=args.limit, online=args.online),
         "check": lambda: client.check(args.sensor_id),
         "price": lambda: client.price(args.sensor_id, agent_tool.when(args.start), agent_tool.when(args.end)),
+        "buy": lambda: client.buy(args.sensor_id, agent_tool.when(args.start), agent_tool.when(args.end)),
         "collect": lambda: client.collect(args.quote_id, args.txid),
     }
     try:
