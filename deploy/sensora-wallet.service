@@ -1,0 +1,27 @@
+[Unit]
+Description=Sensora agent wallet: buys readings inside its owner's limits
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sensora-wallet
+Group=sensora-buyers
+WorkingDirectory=/
+Environment=PYTHONPATH=/opt/sensora/sensora_client/src:/opt/sensora/sensora_agent
+RuntimeDirectory=sensora-wallet
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/usr/bin/python3 -P -m sensora_client.v3.wallet --folder /var/lib/sensora-wallet/money run --socket /run/sensora-wallet/pay.sock --group sensora-buyers
+Restart=on-failure
+RestartSec=5
+MemoryMax=200M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/sensora-wallet
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

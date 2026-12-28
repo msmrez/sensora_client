@@ -139,14 +139,15 @@ class Client:
         return selling.collect_all(lambda path, body: buyer.post(way, path, body), self.key, kept["quote"], txid, self.look_up)
 
     def buy(self, sensor_id: str, start: int, end: int, tries: int = 6, wait: float = 5, again: bool = False) -> dict:
-        """Price, payment by the connected wallet, and delivery. Pays once: hours that were bought here before are collected
-        again and not paid again, unless you say `again`. An order that was paid but not delivered goes on from there."""
+        """Price, payment by the connected wallet, and delivery. The same hours, asked a second time, are collected again and not
+        paid again, unless you say `again`. An order that was paid but not delivered goes on from there."""
         if self.pay is None and self.wallet is None:
             raise Refused("no wallet is connected; pay by hand and use collect")
+        seen = {item["quote_id"] for item in self._read("purchases.json", [])}
         entry = None if again else self._before(sensor_id, start, end)
         paid_before = entry is not None
         if entry is None:
-            entry = self._order(sensor_id, start, end)
+            entry = self._order(sensor_id, start, end, None if again else seen)
         for left in range(tries - 1, -1, -1):
             try:
                 return {**self.collect(entry["quote_id"], entry["txid"]), "satoshis": entry["satoshis"], "txid": entry["txid"], "paid_before": paid_before}
@@ -157,27 +158,33 @@ class Client:
                 time.sleep(wait)
         raise AssertionError("not reached")
 
+    def _same(self, made: list[dict], sensor_id: str, start: int, end: int) -> list[dict]:
+        return [item for item in made if (item["sensor_id"], item.get("from"), item.get("to")) == (sensor_id, start, end)
+                and item["time"] > time.time() - KEPT]
+
     def _before(self, sensor_id: str, start: int, end: int) -> dict | None:
-        """The newest order for the same hours that was paid, or that the wallet can still say something about."""
-        for item in reversed(self._read("purchases.json", [])):
-            if (item["sensor_id"], item.get("from"), item.get("to")) != (sensor_id, start, end) or item["time"] < time.time() - KEPT:
-                continue
-            if item["txid"]:
+        """The newest order for the same hours that was paid. The wallet is asked again when it wasn't sure: it sends the same
+        payment again, and never a second one for the same quote."""
+        for item in self._same(self._read("purchases.json", []), sensor_id, start, end)[:-6:-1]:
+            if item["txid"] and item.get("state") != "unsure":
                 return item
-            kept = self._read(f"quote-{item['quote_id']}.json", None)
-            if self.wallet and kept:  # it stopped between asking the wallet and writing down the answer
-                try:
-                    return self._note({**item, "txid": self.wallet.pay(kept["advert"], kept["quote"])["txid"]})
-                except Refused:
-                    continue
+            if self.wallet is None:
+                raise Refused(f"an earlier order of these hours may have been paid: look in your wallet, and collect quote {item['quote_id']} "
+                              "with its transaction, or order again on purpose")
+            try:
+                return self._by_wallet(item)
+            except Refused:
+                continue
         return None
 
-    def _order(self, sensor_id: str, start: int, end: int) -> dict:
+    def _order(self, sensor_id: str, start: int, end: int, seen: set | None) -> dict:
         quote = self.price(sensor_id, start, end)
         with self._alone():  # also from another program that uses this folder
             made = self._read("purchases.json", [])
+            if seen is not None and any(item["quote_id"] not in seen for item in self._same(made, sensor_id, start, end)):
+                raise Refused("these hours are being bought just now by another order; ask again to get them")
             now = int(time.time())
-            spent = sum(item["satoshis"] for item in made if item["time"] > now - DAY)
+            spent = sum(item["satoshis"] for item in made if item["time"] > now - DAY and item.get("state") != "refused")
             most = self.most_per_day or (self.wallet.status()["per_day"] if self.wallet else 0)
             if spent + quote["satoshis"] > most:
                 raise OverLimit(f"this order of {quote['satoshis']} satoshis would go over the limit of {most} a day")
@@ -185,13 +192,18 @@ class Client:
             self._write("purchases.json", made + [entry])  # counted before the wallet is asked, so a crash can't hide it
         if self.wallet is None:
             return self._note({**entry, "txid": self.pay(quote["address"], quote["satoshis"], quote["memo"])})
-        kept = self._read(f"quote-{quote['quote_id']}.json", None)
+        return self._by_wallet(entry)
+
+    def _by_wallet(self, entry: dict) -> dict:
+        kept = self._read(f"quote-{entry['quote_id']}.json", None)
+        if kept is None:
+            raise Refused("there is no such quote here")
         try:
-            return self._note({**entry, "txid": self.wallet.pay(kept["advert"], kept["quote"])["txid"]})
-        except Refused:  # this wallet says so only when nothing was paid
-            with self._alone():
-                self._write("purchases.json", [item for item in self._read("purchases.json", []) if item["quote_id"] != entry["quote_id"]])
+            paid = self.wallet.pay(kept["advert"], kept["quote"])
+        except Refused:  # not paid, or turned down; the wallet keeps its own count
+            self._note({**entry, "state": "refused"})
             raise
+        return self._note({**entry, "txid": paid["txid"], "state": paid["state"]})
 
     def _note(self, entry: dict) -> dict:
         with self._alone():

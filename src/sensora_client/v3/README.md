@@ -34,22 +34,24 @@ Before it pays, the wallet itself checks that the sensor signed the quote, that 
 ```
 sudo useradd --system --create-home --home-dir /var/lib/sensora-wallet --shell /usr/sbin/nologin sensora-wallet
 sudo groupadd sensora-buyers && sudo usermod -aG sensora-buyers sensora-wallet && sudo usermod -aG sensora-buyers AGENT_USER
-W="sudo -u sensora-wallet env PYTHONPATH=/opt/sensora/sensora_client/src:/opt/sensora/sensora_agent python3 -m sensora_client.v3.wallet --folder /var/lib/sensora-wallet/money"
+W="sudo -u sensora-wallet env -C / PYTHONPATH=/opt/sensora/sensora_client/src:/opt/sensora/sensora_agent python3 -P -m sensora_client.v3.wallet --folder /var/lib/sensora-wallet/money"
 $W make                                             # prints the address to put a little BSV in
 $W limits --per-purchase 1000 --per-day 5000        # satoshis, network fees included
-sudo install -d -o sensora-wallet -g sensora-buyers -m 750 /run/sensora-wallet
-$W run --socket /run/sensora-wallet/pay.sock --group sensora-buyers
+sudo cp /opt/sensora/sensora_client/deploy/sensora-wallet.service /etc/systemd/system/
+sudo systemctl enable --now sensora-wallet          # runs it, now and after every restart
 ```
 
-The code must be in a place that the agent can't change, as `/opt` is here. It needs a computer with Unix sockets: Linux or macOS.
+The code must be in a place that the agent can't change, as `/opt` is here. Keep `-C /` and `-P` (Python 3.11 or newer): without them Python also loads code from the folder you happen to be in, which could be the agent's. The wallet needs Linux or macOS.
 
-- `$W status` shows what it holds and what is left for today. `$W take-out ADDRESS` sends everything back to you.
+- `$W status` shows what it holds and what is left for today. `$W take-out ADDRESS` sends everything back to you, 200 coins at a time.
+- One quote gets one payment. If the network was away, the wallet sends that same payment again by itself, every minute.
+- Everything it signed in the last 24 hours counts toward the day, also a payment that was turned down. So a bad day on the network can use up the limit without a purchase. Payments that waited for the network can arrive on a later day than the one they counted for.
 - `$W limits --only-owner WALLET_KEY` makes it pay only sensors of owners you chose.
 - Changed limits count from the next purchase. Both limits start at 0, and then it pays nothing.
 - The key is in `wallet.key` in that folder. Without a copy of it, the money is gone when the disk is.
 - To let an agent spend what your sensor earns, sign the sensor's owner statement with `--pay-to` and this wallet's address.
 
-What it can't do: it can't tell good readings from bad ones, so a fooled agent can still waste money, up to your limits. Put in no more than you would hand over in cash. It has been tested with made-up money only.
+What it can't do: it can't tell good readings from bad ones, so a fooled agent can still waste money, up to your limits. It doesn't ask the index about sales, so an agent that means harm can have it pay a sensor's former owner, inside the limits; `--only-owner` rules that out. It trusts the computer's clock, so keep that right: after a payment far in the future it buys nothing until that date, and only `take-out` helps. Put in no more than you would hand over in cash. It has been tested with made-up money only.
 
 ## In a program
 

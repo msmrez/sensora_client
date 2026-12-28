@@ -42,7 +42,7 @@ TOOLS = [
 
 WITH_WALLET = [
     {"name": "buy_readings", "description": "Buy some hours or days from a sensor: asks the price, pays from the owner's wallet inside its "
-     "limits, and returns the checked readings. Hours you bought before are not paid again. Check the sensor first.", "inputSchema": {
+     "limits, and returns the checked readings. Asking again for exactly the same from and to does not pay again; other hours that overlap do. Check the sensor first.", "inputSchema": {
          "type": "object", "properties": {"sensor_id": _id, "from": _when, "to": _when}, "required": ["sensor_id", "from", "to"]}},
     {"name": "wallet_status", "description": "What the wallet holds, its limits and what is left for today, in satoshis. Only its owner can "
      "change the limits, outside this tool.", "inputSchema": {"type": "object", "properties": {}}},

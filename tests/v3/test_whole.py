@@ -139,8 +139,10 @@ def test_a_failed_wallet_still_counts_toward_the_day(world):
     client = world.client(pay=broken, most_per_day=30)
     with pytest.raises(RuntimeError):
         client.buy(world.id, START, START + 3600)
-    with pytest.raises(OverLimit):  # it may have paid before it stopped
+    with pytest.raises(Refused, match="may have been paid"):  # before it stopped
         client.buy(world.id, START, START + 3600)
+    with pytest.raises(OverLimit):
+        client.buy(world.id, START, START + 3600, again=True)
 
 
 def test_real_buyers_are_not_shown_made_up_readings(world):
@@ -251,7 +253,7 @@ def test_two_programs_share_one_daily_limit(world):
 
     def go(client):
         try:
-            results.append(client.buy(world.id, START, START + 3600)["satoshis"])
+            results.append(client.buy(world.id, START, START + 3600, again=True)["satoshis"])
         except OverLimit:
             results.append(0)
 
