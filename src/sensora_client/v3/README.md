@@ -43,7 +43,7 @@ sudo systemctl enable --now sensora-wallet          # runs it, now and after eve
 
 The code must be in a place that the agent can't change, as `/opt` is here. Keep `-C /` and `-P` (Python 3.11 or newer): without them Python also loads code from the folder you happen to be in, which could be the agent's. The wallet needs Linux or macOS.
 
-- `$W status` shows what it holds and what is left for today. `$W take-out ADDRESS` sends everything back to you, 200 coins at a time.
+- `$W status` shows what it holds and what is left for today. `$W take-out ADDRESS` sends everything back to you, 200 coins at a time, and keeps buyers away while it does.
 - One quote gets one payment. If the network was away, the wallet sends that same payment again by itself, every minute.
 - Everything it signed in the last 24 hours counts toward the day, also a payment that was turned down. So a bad day on the network can use up the limit without a purchase. Payments that waited for the network can arrive on a later day than the one they counted for.
 - `$W limits --only-owner WALLET_KEY` makes it pay only sensors of owners you chose.
@@ -51,7 +51,7 @@ The code must be in a place that the agent can't change, as `/opt` is here. Keep
 - The key is in `wallet.key` in that folder. Without a copy of it, the money is gone when the disk is.
 - To let an agent spend what your sensor earns, sign the sensor's owner statement with `--pay-to` and this wallet's address.
 
-What it can't do: it can't tell good readings from bad ones, so a fooled agent can still waste money, up to your limits. It doesn't ask the index about sales, so an agent that means harm can have it pay a sensor's former owner, inside the limits; `--only-owner` rules that out. It trusts the computer's clock, so keep that right: after a payment far in the future it buys nothing until that date, and only `take-out` helps. Put in no more than you would hand over in cash. It has been tested with made-up money only.
+What it can't do: it can't tell good readings from bad ones, so a fooled agent can still waste money, up to your limits. It doesn't ask the index about sales, so an agent that means harm can have it pay a sensor's former owner, inside the limits; `--only-owner` rules that out. It trusts the computer's clock, so keep that in step with the internet (`timedatectl`). When the clock goes back by more than five minutes it signs nothing, until the time is right again or you say `$W clock-is-right`. Put in no more than you would hand over in cash. It has been tested with made-up money only.
 
 ## In a program
 

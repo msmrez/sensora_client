@@ -40,6 +40,7 @@ from sensora_core.encoding import sha256
 from sensora_core.keys import ORDER, Key, bsv_address
 
 DAY = 86400
+PAGE = 1000
 UNSPENT = "https://api.bitails.io/address/{}/unspent"
 LIMITS = {"per_purchase": 0, "per_day": 0, "fee_per_kb": 100, "simulated": False, "owners": None}
 MOST_FEE_PER_KB = 1000   # satoshis; a mistyped fee must not empty the wallet
@@ -48,6 +49,9 @@ MOST_INPUTS = 200
 MOST_NEW = 40            # transactions to look up at a time
 MOST_LINES = 16          # buyers that can be connected at once
 HOUR = 3600
+CLOCK_SLIP = 300         # seconds that the clock may go back
+LEAST = 20               # satoshis; a smaller coin is never looked at
+TAKING_OUT = "taking-out"  # a file that keeps buyers away while the owner takes the money out
 LOOK_AGAIN = 60          # seconds between looks for new money and lost payments
 MOST_ASKED = 400_000     # bytes in one request
 INPUT, OUTPUT = 149, 34  # bytes of a signed input, and of an output to an address
@@ -59,8 +63,12 @@ class OverLimit(Refused):
     """Over a limit that the owner set."""
 
 
-class Busy(Refused):
-    """Another program is using the wallet."""
+class TurnedDown(Refused):
+    """It was signed, and the network said no. Asking again sends the same payment again."""
+
+
+class Busy(OSError):
+    """Another program is using the wallet, so nothing is known about what was asked."""
 
 
 # --- transactions -----------------------------------------------------------------
@@ -106,26 +114,50 @@ def _fee(inputs: int, outs: bytes, per_kb: int) -> int:
     return max(1, -(-(10 + 4 + inputs * INPUT + len(outs)) * per_kb // 1000))
 
 
-def unspent(address: str) -> list[tuple[str, int, int]]:
-    """[(txid, output number, satoshis)] that a service says belong to this address. The satoshis only say where to look
-    first; what counts is read from the transactions."""
-    asked = urllib.request.Request(UNSPENT.format(address), headers={"User-Agent": "sensora"})
+def unspent(address: str, ask=None) -> tuple[list[tuple[str, int, int]], bool]:
+    """([(txid, output number, satoshis)], whether that is all) that a service says belong to this address. The satoshis only
+    say where to look first; what counts is read from the transactions."""
+    found, place, until = {}, 0, time.monotonic() + 60
     try:
-        with urllib.request.urlopen(asked, timeout=15) as answer:
-            found = json.loads(answer.read(30_000_000))
-        return [(str(item["txid"]), int(item["vout"]), int(item["satoshis"])) for item in found["unspent"]]
+        while time.monotonic() < until:  # page by page, until one brings nothing new
+            page = (ask or _ask_page)(f"{UNSPENT.format(address)}?from={place}&limit={PAGE}")["unspent"]
+            before = len(found)
+            found.update({(str(item["txid"]), int(item["vout"])): int(item["satoshis"]) for item in page})
+            if len(found) == before:
+                return [(*coin, sats) for coin, sats in found.items()], True
+            place += len(page)
+    except (OSError, KeyError, TypeError, ValueError):
+        if not found:
+            raise OSError("the list of coins could not be read") from None
+    return [(*coin, sats) for coin, sats in found.items()], False
+
+
+def _ask_page(url: str) -> dict:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "sensora"}), timeout=15) as answer:
+            return json.loads(answer.read(5_000_000))
     except urllib.error.HTTPError as error:
         if error.code == 404:
-            return []
+            return {"unspent": []}
         raise
-    except (KeyError, TypeError, ValueError):
-        raise OSError("the list of coins could not be read") from None
+
+
+def uptime() -> tuple[str, int]:
+    """(which start of this computer, seconds since then): a time that nobody can set forward or back."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip(), int(time.clock_gettime(time.CLOCK_BOOTTIME))
+    except (OSError, AttributeError):  # not Linux: count from the start of this program
+        return _THIS_RUN, int(time.monotonic())
+
+
+_THIS_RUN = os.urandom(8).hex()
 
 
 # --- the wallet -------------------------------------------------------------------
 
 class Wallet:
-    def __init__(self, folder: str | Path, pass_on=broadcast.pass_on, look_up=payments.look_up, unspent=unspent, clock=time.time):
+    def __init__(self, folder: str | Path, pass_on=broadcast.pass_on, look_up=payments.look_up, unspent=unspent, clock=time.time,
+                 uptime=uptime):
         self.folder = Path(folder)
         for name in ("wallet.key", "wallet.db"):
             if not (self.folder / name).exists():  # without its list of payments it would pay again
@@ -134,8 +166,8 @@ class Wallet:
             raise Refused(f"other users can open {self.folder}; run: chmod 700 {self.folder}")
         self.key = Key.load_or_create(self.folder / "wallet.key")
         self.address = bsv_address(self.key.public)
-        self.pass_on, self.look_up, self.unspent, self.clock = pass_on, look_up, unspent, clock
-        self.lock, self.looked, self.skip = threading.RLock(), 0.0, {}
+        self.pass_on, self.look_up, self.unspent, self.clock, self.uptime = pass_on, look_up, unspent, clock, uptime
+        self.lock, self.looked, self.skip, self.sent, self.there = threading.RLock(), 0.0, {}, {}, {}
         self.db = self._database(self.folder)
 
     @staticmethod
@@ -148,7 +180,8 @@ class Wallet:
                                               failed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (txid, number));
             CREATE TABLE IF NOT EXISTS payments (memo TEXT PRIMARY KEY, txid TEXT NOT NULL UNIQUE, raw TEXT NOT NULL, coins TEXT NOT NULL,
                                                  sensor TEXT NOT NULL, satoshis INTEGER NOT NULL, fee INTEGER NOT NULL,
-                                                 time INTEGER NOT NULL, state TEXT NOT NULL);
+                                                 time INTEGER NOT NULL, state TEXT NOT NULL, boot TEXT NOT NULL, up INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS clock (one INTEGER PRIMARY KEY CHECK (one = 1), latest INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS known (sensor TEXT PRIMARY KEY, owners TEXT NOT NULL);
         """)
         return db
@@ -162,7 +195,9 @@ class Wallet:
             raise Refused(f"there is a wallet in {folder} already")
         os.chmod(folder, 0o700)
         cls.set_limits(folder)
-        cls._database(folder).close()
+        db = cls._database(folder)
+        db.execute("INSERT INTO clock VALUES (1, ?)", (int(time.time()),))
+        db.close()
         return bsv_address(Key.load_or_create(folder / "wallet.key").public)
 
     @classmethod
@@ -224,6 +259,7 @@ class Wallet:
             before = self.db.execute("SELECT * FROM payments WHERE memo = ?", (memo,)).fetchone()
             if before:
                 return self._result(before, self._send(before))
+            self._watch_clock()
             limits = self.limits()
             found, terms = self._check(advert, quote, limits)
             price = terms["price_sats"]
@@ -263,18 +299,31 @@ class Wallet:
         return found, terms
 
     def _now(self) -> int:
-        """Never earlier than the newest payment, so setting the clock back can't open the day again."""
-        newest = self.db.execute("SELECT MAX(time) FROM payments").fetchone()[0] or 0
-        return max(int(self.clock()), newest)
+        """Never earlier than the latest time seen, so that a clock which went back can't open the day again."""
+        latest = self.db.execute("SELECT latest FROM clock").fetchone()
+        return max(int(self.clock()), latest["latest"] if latest else 0)
+
+    def _watch_clock(self) -> None:
+        """Remembers the latest time. A payment that is written down under a wrong, earlier time would soon stop counting."""
+        now = self._now()
+        if now - self.clock() > CLOCK_SLIP:
+            raise Refused("the computer's clock is behind the latest time this wallet saw, so it signs nothing; its owner can set this right")
+        self.db.execute("INSERT INTO clock VALUES (1, ?) ON CONFLICT DO UPDATE SET latest = excluded.latest", (now,))
+
+    def _is_fresh(self, row, age: int = HOUR) -> bool:
+        return -CLOCK_SLIP <= self.clock() - row["time"] < age
 
     def _spent(self, now: int) -> int:
-        """All that was signed in the last 24 hours, with fees, whatever became of it."""
-        return self.db.execute("SELECT COALESCE(SUM(satoshis + fee), 0) FROM payments WHERE time > ?", (now - DAY,)).fetchone()[0]
+        """All that was signed in the last 24 hours, with fees, whatever became of it. Also by the time that this computer has
+        been on, because a clock that was behind and then set right would open the day again."""
+        boot, up = self.uptime()
+        return self.db.execute("SELECT COALESCE(SUM(satoshis + fee), 0) FROM payments WHERE time > ? OR (boot = ? AND up > ?)",
+                               (now - DAY, boot, up - DAY)).fetchone()[0]
 
     @staticmethod
     def _dust(limits: dict) -> int:
         """A coin of this or less costs more to spend than it brings. Strangers can send any number of them."""
-        return INPUT * limits["fee_per_kb"] // 1000
+        return max(LEAST, INPUT * limits["fee_per_kb"] // 1000)
 
     def _free(self, limits: dict) -> list[tuple[str, int, int]]:
         """Coins to spend. The ones of a payment that was turned down come last, since something may be wrong with them."""
@@ -306,8 +355,8 @@ class Wallet:
         raw = sign(self.key, coins, outputs)
         txid = _id(raw)
         with self._written_together():
-            self.db.execute("INSERT INTO payments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (memo, txid, raw.hex(), json.dumps(coins), sensor, sats, fee, now, UNSURE))
+            self.db.execute("INSERT INTO payments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (memo, txid, raw.hex(), json.dumps(coins), sensor, sats, fee, now, UNSURE, *self.uptime()))
             self._spend(txid, coins)
             if owners is not None:
                 self.db.execute("INSERT OR REPLACE INTO known VALUES (?, ?)", (sensor, json.dumps(owners)))
@@ -322,6 +371,9 @@ class Wallet:
         if row["state"] == SENT and not again:
             return SENT
         raw, txid = bytes.fromhex(row["raw"]), row["txid"]
+        if not again and time.monotonic() - self.sent.get(txid, -LOOK_AGAIN) < LOOK_AGAIN - 1:
+            return row["state"]  # asked again and again: once a minute is enough for the network
+        self.sent[txid] = time.monotonic()
         try:
             state = self.pass_on(raw, txid)
         except Exception:  # it may be on its way
@@ -343,7 +395,7 @@ class Wallet:
     @staticmethod
     def _result(row, state: str) -> dict:
         if state == REFUSED:
-            raise Refused("the network turned the payment down; it still counts toward the day, in case it gets through after all")
+            raise TurnedDown("the network turned the payment down; it still counts toward the day, in case it gets through after all")
         return {"txid": row["txid"], "satoshis": row["satoshis"], "fee": row["fee"], "state": state}
 
     # --- keeping up with the network ------------------------------------------------
@@ -356,31 +408,38 @@ class Wallet:
             self.looked = self.clock()
             try:
                 with self._alone(wait=0):
+                    self._watch_clock()
                     self._settle()
-            except Busy:
+            except (Busy, Refused):
                 pass
 
     def _settle(self) -> bool:
-        """Sends payments again that may not have arrived, and brings the coins up to date. False if the network can't be asked."""
+        """Sends payments again that may not have arrived, and brings the coins up to date. False if the coins could not all be seen."""
         for row in self.db.execute("SELECT * FROM payments WHERE state = ? ORDER BY RANDOM() LIMIT 5", (UNSURE,)).fetchall():
             if self._send(row) == UNSURE:
                 break  # the network is still out of reach
         try:
-            there = {(str(txid), int(number)): int(sats) for txid, number, sats in self.unspent(self.address)}
+            coins, whole = self.unspent(self.address)
+            self.there = {(str(txid), int(number)): int(sats) for txid, number, sats in coins}
         except Exception:
+            self.there = {}
             return False  # what is here still counts; the next look may work
+        there, mine = self.there, {row["txid"]: row for row in self.db.execute("SELECT * FROM payments")}
         kept = {(row["txid"], row["number"]): row for row in self.db.execute("SELECT * FROM coins")}
         stale = []
         for place, coin in kept.items():
-            if coin["spent_by"] is None and coin["failed"] and place not in there:  # it was spent somewhere else, or never came
-                self.db.execute("DELETE FROM coins WHERE txid = ? AND number = ?", place)
-            elif coin["spent_by"] and place in there:
-                stale += self.db.execute("SELECT * FROM payments WHERE txid = ? AND state = ? AND time < ?",
-                                         (coin["spent_by"], SENT, self._now() - HOUR)).fetchall()
+            made, spender = mine.get(coin["txid"]), mine.get(coin["spent_by"])
+            if coin["spent_by"] is None and place not in there and whole and not (made and made["state"] == SENT and self._is_fresh(made)):
+                self.db.execute("DELETE FROM coins WHERE txid = ? AND number = ?", place)  # spent somewhere else, or it never came
+            elif spender and place in there and spender["state"] == SENT and not self._is_fresh(spender):
+                stale.append(spender)
+            elif spender and place in there and spender["state"] == UNSURE and not self._is_fresh(spender, DAY):
+                # Free after a day. If the old payment still arrives, it and a new one spend the same coin, so only one counts.
+                self.db.execute("UPDATE coins SET spent_by = NULL, failed = failed + 1 WHERE txid = ? AND number = ?", place)
         if stale:  # paid an hour ago and the coin is still there: that payment was lost, or never sent
             self._send(random.choice(stale), again=True)
         self._take_in({place: sats for place, sats in there.items() if place not in kept})
-        return True
+        return whole
 
     def _take_in(self, new: dict[tuple[str, int], int]) -> None:
         """Coins that came in. The amount is read from the transaction itself, whose id proves it."""
@@ -388,7 +447,7 @@ class Wallet:
         try:
             least = self._dust(self.limits())
         except Refused:
-            least = self._dust(LIMITS)
+            least = LEAST
         self.skip = {txid: until for txid, until in self.skip.items() if now < until <= now + HOUR}
         for (txid, number), said in sorted(new.items(), key=lambda item: -item[1]):  # the largest first
             if said <= least or txid in self.skip:
@@ -408,11 +467,13 @@ class Wallet:
                 self.db.execute("INSERT OR IGNORE INTO coins (txid, number, satoshis) VALUES (?, ?, ?)", (txid, number, outputs[number][0]))
 
     @contextmanager
-    def _alone(self, wait: float = 60):
+    def _alone(self, wait: float = 60, owner: bool = False):
         """One payment at a time, also when two programs open this folder. A crash lets go of the lock."""
         import fcntl  # not on Windows, where this wallet can't run
         with self.lock, open(self.folder / "lock", "a") as file:
-            until = time.monotonic() + wait
+            until, closed = time.monotonic() + wait, self.folder / TAKING_OUT
+            if not owner and closed.exists() and abs(time.time() - closed.stat().st_mtime) < 600:  # older: left by a crash
+                raise Busy("the owner is taking the money out")
             while True:
                 try:
                     fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -443,20 +504,32 @@ class Wallet:
             limits = self.limits()
         except Refused:
             limits = dict(LIMITS)
-        with self._alone():
-            if not self._settle():
-                raise Refused("the network can't be reached now, so nothing was sent; try again later")
-            there = {(txid, number) for txid, number, _ in self.unspent(self.address)}
-            lost = [(row["txid"], row["number"], row["satoshis"]) for row in self.db.execute(
-                "SELECT c.*, p.state, p.time FROM coins c LEFT JOIN payments p ON p.txid = c.spent_by WHERE c.spent_by IS NOT NULL AND c.satoshis > ?",
-                (self._dust(limits),)) if (row["txid"], row["number"]) in there and not (row["state"] == SENT and row["time"] > self._now() - HOUR)]
-            everything = self._free(limits) + lost
-            coins = everything[:MOST_INPUTS]
-            fee, total = _fee(len(coins), bytes(OUTPUT), limits["fee_per_kb"]), sum(sats for _, _, sats in coins)
-            if total <= fee:
-                raise Refused(f"the wallet holds {total} satoshis, which is not enough to send")
-            row = self._sign(f"taken out {os.urandom(16).hex()}", "", coins, [(total - fee, script)], 0, 0, self._now())
-            return {"txid": row["txid"], "satoshis": total - fee, "fee": fee, "state": self._send(row), "coins_left": len(everything) - len(coins)}
+        closed = self.folder / TAKING_OUT
+        closed.touch()
+        try:
+            with self._alone(owner=True):
+                whole = self._settle()  # when the network can't be asked, what is known here goes out
+                lost = [(row["txid"], row["number"], row["satoshis"]) for row in self.db.execute(
+                    "SELECT c.*, p.state, p.time FROM coins c LEFT JOIN payments p ON p.txid = c.spent_by WHERE c.spent_by IS NOT NULL AND c.satoshis > ?",
+                    (self._dust(limits),)) if (row["txid"], row["number"]) in self.there and not (row["state"] == SENT and self._is_fresh(row))]
+                everything = self._free(limits) + lost
+                coins = everything[:MOST_INPUTS]
+                fee, total = _fee(len(coins), bytes(OUTPUT), limits["fee_per_kb"]), sum(sats for _, _, sats in coins)
+                if total <= fee:
+                    raise Refused(f"the wallet holds {total} satoshis, which is not enough to send" if whole else
+                                  "the network can't be asked about this wallet's money now; try again later")
+                row = self._sign(f"taken out {os.urandom(16).hex()}", "", coins, [(total - fee, script)], 0, 0, self._now())
+                return {"txid": row["txid"], "satoshis": total - fee, "fee": fee, "state": self._send(row), "coins_left": len(everything) - len(coins)}
+        finally:
+            closed.unlink(missing_ok=True)
+
+    def clock_is_right(self) -> int:
+        """After the clock had been wrong: takes the time it shows now as the right one. Payments that were written down under a
+        later time count from now on. Returns how many."""
+        with self._alone(owner=True), self._written_together():
+            now = int(self.clock())
+            self.db.execute("INSERT INTO clock VALUES (1, ?) ON CONFLICT DO UPDATE SET latest = excluded.latest", (now,))
+            return self.db.execute("UPDATE payments SET time = ? WHERE time > ?", (now, now)).rowcount
 
 
 # --- the socket between a buyer and the wallet ----------------------------------------
@@ -488,7 +561,7 @@ def serve(wallet: Wallet, path: str | Path, group: str | None = None):
                 else:
                     answer = {"refused": "the wallet can be asked for status or pay"}
             except Refused as reason:
-                answer = {"refused": str(reason), "over_limit": isinstance(reason, OverLimit)}
+                answer = {"refused": str(reason), "kind": type(reason).__name__}
             except (AttributeError, RecursionError, ValueError):
                 answer = {"refused": "the request is not in the right form"}
             except OSError:
@@ -547,7 +620,7 @@ class WalletLink:
             with line.makefile("rb") as file:
                 answer = json.loads(file.readline(MOST_ASKED) or b"{}")
         if "refused" in answer:
-            raise (OverLimit if answer.get("over_limit") else Refused)(f"the wallet says: {answer['refused']}")
+            raise {"OverLimit": OverLimit, "TurnedDown": TurnedDown}.get(answer.get("kind"), Refused)(f"the wallet says: {answer['refused']}")
         if not answer or "problem" in answer:  # it may have paid; asking again about the same quote tells
             raise OSError(f"the wallet did not answer: {answer.get('problem', 'nothing came back')}")
         return answer

@@ -38,8 +38,8 @@ class Network:
 
     def unspent(self, address):
         mine = payments.pay_script(address)
-        return [(txid, n, sats) for txid, raw in self.known.items() for n, (sats, script) in enumerate(payments.outputs(raw))
-                if script == mine and (txid, n) not in self.spent]
+        return [(txid, n, sats) for txid, raw in list(self.known.items()) for n, (sats, script) in enumerate(payments.outputs(raw))
+                if script == mine and (txid, n) not in self.spent], True
 
     def look_up(self, txid):
         return self.known.get(txid), txid in self.known
@@ -197,6 +197,7 @@ def test_a_refused_payment_still_counts_and_its_quote_gets_no_second_one(world):
     paid = sum(payments.outputs(raw)[0][0] for raw in world.net.paid)
     assert 700 < paid <= world.purse.status()["spent_24_hours"] <= 1000
     world.purse.pass_on = right
+    world.purse.sent.clear()                              # a minute later
     assert world.purse.pay(advert, one)["state"] == SENT  # the same payment, found to be there
 
 
@@ -219,6 +220,7 @@ def test_an_unsure_payment_counts_and_is_tried_again_not_replaced(world):
     assert world.purse.status()["not_confirmed_sent"] == 1
     world.net.says = SENT
     world.time[0] += 61
+    world.purse.sent.clear()
     status = world.purse.status()                      # nobody has to ask for the quote again
     assert status["not_confirmed_sent"] == 0 and status["balance"] == 5000 - 72 - first["fee"]
     assert world.purse.pay(advert, one) == {**first, "state": SENT} and len(world.net.paid) == 1
@@ -259,7 +261,7 @@ def test_many_at_once_stay_inside_the_day(world):
 
 
 def test_a_lying_coin_service_cannot_make_it_overpay(world):
-    world.purse.unspent = lambda address: [("ab" * 32, 0, 9 ** 9), (list(world.net.known)[0], 7, 9 ** 9), (list(world.net.known)[0], -1, 9 ** 9)]
+    world.purse.unspent = lambda address: [("ab" * 32, 0, 9 ** 9), (list(world.net.known)[0], 7, 9 ** 9), (list(world.net.known)[0], -1, 9 ** 9)], True
     assert world.purse.status()["balance"] == 0
     with pytest.raises(Refused, match="not enough"):
         world.purse.pay(world.sensor.shop.advert, quote(world))
@@ -311,7 +313,7 @@ def test_take_out_works_after_the_network_was_away(world):
 def test_take_out_with_damaged_limits_and_without_a_network(world):
     (world.folder / "wallet" / "limits.json").write_text("")
     right, world.purse.unspent = world.purse.unspent, lambda address: 1 / 0
-    with pytest.raises(Refused, match="can't be reached"):
+    with pytest.raises(Refused, match="can't be asked"):
         world.purse.take_out(bsv_address(Key.new().public))
     world.purse.unspent = right
     assert world.purse.take_out(bsv_address(Key.new().public))["state"] == SENT
@@ -347,7 +349,7 @@ def test_dust_and_unreadable_transactions_do_not_hide_a_deposit(world):
             raise payments.Unreachable
         return right(txid)
     world.purse.look_up = look_up
-    world.purse.unspent = lambda address: [(huge, 0, 10 ** 9)] + world.net.unspent(address)
+    world.purse.unspent = lambda address: ([(huge, 0, 10 ** 9)] + world.net.unspent(address)[0], True)
     world.time[0] += 61
     assert world.purse.status()["balance"] == status + 40000
     out = world.purse.take_out(bsv_address(Key.new().public))
@@ -368,6 +370,90 @@ def test_a_wallet_without_its_list_of_payments_does_not_start(world):
     (world.folder / "wallet" / "wallet.db").unlink()
     with pytest.raises(Refused, match="wallet.db"):
         world.open()
+
+
+def test_a_clock_that_was_wrong_does_not_open_the_day_twice(world):
+    advert = world.sensor.shop.advert
+    world.purse.status()
+    world.time[0] = NOW - 3 * DAY
+    with pytest.raises(Refused, match="clock"):
+        world.purse.pay(advert, quote(world, 10))
+    world.time[0] = NOW + 400 * DAY                       # far ahead: what is written down there would block the day until then
+    with pytest.raises(Refused):
+        world.purse.pay(advert, quote(world, 10))
+    world.time[0] = NOW
+    with pytest.raises(Refused, match="clock"):
+        world.purse.pay(advert, quote(world, 10))
+    world.purse.clock_is_right()
+    spent = world.purse.pay(advert, quote(world, 10))["satoshis"]
+    world.purse.db.execute("UPDATE payments SET time = time + 99999999")
+    world.purse.clock_is_right()                          # nothing is forgotten by this
+    assert world.purse.status()["spent_24_hours"] > spent
+
+
+def test_a_clock_that_was_behind_and_is_set_right_does_not_open_the_day_again(world):
+    advert, spent = world.sensor.shop.advert, 0
+    for day in (0, 2):                                    # a jump forward of two days, while the computer was on for a second
+        world.time[0] = NOW + 100 + day * DAY
+        with pytest.raises(Refused):
+            while True:
+                spent += world.purse.pay(world.sensor._advert(world.time[0]), quote(world, 10, now=world.time[0]))["satoshis"]
+    assert spent <= 1000
+
+
+def test_coins_that_vanished_are_not_used(world):
+    advert = world.sensor.shop.advert
+    for tag in range(2, 12):
+        world.net.give(world.purse.address, 9000, tag=tag)
+    assert world.purse.status()["balance"] == 95000
+    world.net.known = dict(list(world.net.known.items())[:1])
+    world.time[0] += 61
+    assert world.purse.status()["balance"] == 5000 and world.purse.pay(advert, quote(world, 2))["state"] == SENT
+
+
+def test_a_payment_that_stays_unsure_gives_its_coin_back_after_a_day(world):
+    advert = world.sensor.shop.advert
+    world.net.says = UNSURE
+    world.purse.pay(advert, quote(world, 2))
+    world.time[0] += 3 * HOUR
+    assert world.purse.status()["balance"] == 0
+    world.time[0] += DAY
+    assert world.purse.status()["balance"] == 5000
+
+
+def test_buyers_wait_while_the_owner_takes_the_money_out(world, served):
+    one, during = quote(world), []
+    right = world.purse.pass_on
+
+    def pass_on(raw, txid):
+        with pytest.raises(OSError):
+            served.pay(world.sensor.shop.advert, one)
+        during.append(1)
+        return right(raw, txid)
+    other = world.open()
+    other.pass_on = pass_on
+    assert other.take_out(bsv_address(Key.new().public))["state"] == SENT and during == [1]
+    assert not (world.folder / "wallet" / wallet.TAKING_OUT).exists()
+
+
+def test_the_list_of_coins_comes_in_pages():
+    coins = [{"txid": f"{n:064x}", "vout": 0, "satoshis": n} for n in range(250)]
+
+    def ask(url, capped=100):
+        start = int(url.split("from=")[1].split("&")[0])
+        return {"unspent": coins[start:start + capped]}
+    assert wallet.unspent("x", ask) == ([(c["txid"], 0, c["satoshis"]) for c in coins], True)
+    assert wallet.unspent("x", lambda url: {"unspent": coins})[1]   # a service that sends all, whatever is asked
+    assert wallet.unspent("x", lambda url: {"unspent": []}) == ([], True)
+    with pytest.raises(OSError):
+        wallet.unspent("x", lambda url: {"error": 1})
+
+    def breaks(url):
+        if "from=0&" not in url:
+            raise OSError
+        return {"unspent": coins[:100]}
+    found, whole = wallet.unspent("x", breaks)
+    assert len(found) == 100 and not whole
 
 
 def test_two_programs_wait_for_each_other(world, monkeypatch):
@@ -448,6 +534,7 @@ def test_a_payment_that_was_not_sure_is_sent_again_by_the_next_buy(world, served
     with pytest.raises(Refused, match="402"):
         client.buy(world.id, START, START + HOUR, tries=1)
     world.net.says = SENT
+    world.purse.sent.clear()  # a minute later
     done = client.buy(world.id, START, START + HOUR, tries=1)
     assert done["paid_before"] and len(done["readings"]) == 12 and len(world.net.paid) == 1
 
@@ -483,3 +570,27 @@ def test_idle_buyers_can_not_take_all_places(world, served):
         line.close()
     time.sleep(0.3)
     assert served.status()["balance"] == 5000
+
+
+def test_a_busy_wallet_is_not_a_refusal(world, served):
+    client = Client(world.url, world.folder / "agent", look_up=world.net.look_up, simulated=True, wallet=served)
+    world.net.says = UNSURE
+    with pytest.raises(Refused, match="402"):
+        client.buy(world.id, START, START + HOUR, tries=1)
+    (world.folder / "wallet" / wallet.TAKING_OUT).touch()
+    with pytest.raises(OSError):
+        client.buy(world.id, START, START + HOUR, tries=1)
+    (world.folder / "wallet" / wallet.TAKING_OUT).unlink()
+    world.net.says = SENT
+    world.purse.sent.clear()
+    assert client.buy(world.id, START, START + HOUR, tries=1)["paid_before"] and len(world.net.paid) == 1
+
+
+def test_a_refused_order_can_be_bought_again(world, served):
+    client = Client(world.url, world.folder / "agent", look_up=world.net.look_up, simulated=True, wallet=served)
+    world.net.says = REFUSED
+    for _ in range(2):
+        with pytest.raises(Refused, match="turned"):
+            client.buy(world.id, START, START + HOUR, tries=1)
+    world.net.says = SENT
+    assert len(client.buy(world.id, START, START + HOUR, tries=1)["readings"]) == 12

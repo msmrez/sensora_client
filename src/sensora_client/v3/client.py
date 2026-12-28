@@ -18,7 +18,7 @@ from sensora_core import buyer, documents, payments, selling
 from sensora_core.documents import Refused
 from sensora_core.keys import Key
 
-from .wallet import OverLimit
+from .wallet import OverLimit, TurnedDown
 
 DAY = 86400
 KEPT = 7 * DAY  # a sensor delivers a paid order for a week
@@ -165,8 +165,8 @@ class Client:
     def _before(self, sensor_id: str, start: int, end: int) -> dict | None:
         """The newest order for the same hours that was paid. The wallet is asked again when it wasn't sure: it sends the same
         payment again, and never a second one for the same quote."""
-        for item in self._same(self._read("purchases.json", []), sensor_id, start, end)[:-6:-1]:
-            if item["txid"] and item.get("state") != "unsure":
+        for item in self._same(self._read("purchases.json", []), sensor_id, start, end)[::-1]:
+            if item["txid"] and item.get("state") not in ("unsure", "refused"):
                 return item
             if self.wallet is None:
                 raise Refused(f"an earlier order of these hours may have been paid: look in your wallet, and collect quote {item['quote_id']} "
@@ -200,8 +200,12 @@ class Client:
             raise Refused("there is no such quote here")
         try:
             paid = self.wallet.pay(kept["advert"], kept["quote"])
-        except Refused:  # not paid, or turned down; the wallet keeps its own count
+        except TurnedDown:  # signed, so it could still arrive; the wallet is asked again next time
             self._note({**entry, "state": "refused"})
+            raise
+        except Refused:  # never signed, so there is nothing to remember
+            with self._alone():
+                self._write("purchases.json", [item for item in self._read("purchases.json", []) if item["quote_id"] != entry["quote_id"]])
             raise
         return self._note({**entry, "txid": paid["txid"], "state": paid["state"]})
 

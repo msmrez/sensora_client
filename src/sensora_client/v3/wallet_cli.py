@@ -22,6 +22,7 @@ def main() -> None:
     limits.add_argument("--only-owner", action="append", metavar="WALLET_KEY", help="pay only sensors of this owner; repeat it for more, or give 'any'")
     limits.add_argument("--simulated", choices=("yes", "no"), help="also pay for made-up readings, for a test")
     commands.add_parser("status", help="what it holds, and what is left for today")
+    commands.add_parser("clock-is-right", help="after this computer's clock had been wrong: go on from the time it shows now")
     run = commands.add_parser("run", help="let buyers on this computer use it")
     run.add_argument("--socket", required=True, help="the file through which they reach it")
     run.add_argument("--group", help="users of this group may use it; without it, only your own user")
@@ -44,6 +45,8 @@ def main() -> None:
             print(json.dumps(wallet.status(), indent=1))
         elif args.command == "take-out":
             print(json.dumps(wallet.take_out(args.address), indent=1))
+        elif args.command == "clock-is-right":
+            print(f"Going on from now. {wallet.clock_is_right()} payments from later times count from now on.")
         else:
             server = serve(wallet, args.socket, args.group)
             def keep_up():
@@ -56,7 +59,7 @@ def main() -> None:
             threading.Thread(target=keep_up, daemon=True).start()
             print(f"Paying inside your limits for whoever can open {args.socket}", flush=True)
             server.serve_forever()
-    except (Refused, ValueError) as reason:
+    except (Refused, OSError, ValueError) as reason:
         sys.exit(f"Not done: {reason}")
     except KeyboardInterrupt:
         pass
